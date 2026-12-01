@@ -1350,7 +1350,7 @@ namespace road {
             if (lane.GetType() != road::Lane::LaneType::Sidewalk) {
               lane_meshes.push_back(mesh_factory.Generate(lane));
             } else {
-              sidewalk_lane_meshes.push_back(mesh_factory.Generate(lane));
+              sidewalk_lane_meshes.push_back(mesh_factory.GenerateKerb(lane));
             }
           }
         }

@@ -58,6 +58,12 @@ namespace geom {
     std::unique_ptr<Mesh> GenerateSidewalk(const road::LaneSection &lane_section) const;
     std::unique_ptr<Mesh> GenerateSidewalk(const road::Lane &lane) const;
     std::unique_ptr<Mesh> GenerateSidewalk(const road::Lane &lane, const double s_start, const double s_end) const;
+
+    /// Generates a sidewalk lane as a kerb for the run-time road mesh: the
+    /// top, a face on each side that leans outward and reaches one metre
+    /// below the top, and a closed face at each end of the lane.
+    std::unique_ptr<Mesh> GenerateKerb(const road::Lane &lane) const;
+    std::unique_ptr<Mesh> GenerateKerb(const road::Lane &lane, const double s_start, const double s_end) const;
     // -- Walls --
 
     /// Genrates a mesh representing a wall on the road corners to avoid

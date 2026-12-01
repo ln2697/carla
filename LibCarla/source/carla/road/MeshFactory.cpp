@@ -354,6 +354,104 @@ namespace geom {
     out_mesh.EndMaterial();
     return std::make_unique<Mesh>(out_mesh);
   }
+  std::unique_ptr<Mesh> MeshFactory::GenerateKerb(const road::Lane &lane) const {
+    const double s_start = lane.GetDistance() + EPSILON;
+    const double s_end = lane.GetDistance() + lane.GetLength() - EPSILON;
+    return GenerateKerb(lane, s_start, s_end);
+  }
+
+  std::unique_ptr<Mesh> MeshFactory::GenerateKerb(
+      const road::Lane &lane, const double s_start, const double s_end) const {
+    RELEASE_ASSERT(road_param.resolution > 0.0);
+    Mesh out_mesh;
+    // The lane with lane_id 0 have no physical representation in OpenDRIVE
+    if (lane.GetId() == 0) {
+      return std::make_unique<Mesh>(out_mesh);
+    }
+    // A sidewalk drawn as a flat ribbon at kerb height floats: the ground
+    // under it is at road level and the gap shows from the roadway. The
+    // faces reach one metre below the top so the ground always covers their
+    // foot, and they lean outward by a third of their height, like a real
+    // kerb, so a material projected from above does not smear over them.
+    constexpr float depth = 1.0f;
+    constexpr float lean = depth / 3.0f;
+    const size_t vertices_in_width = 6;
+    std::vector<geom::Vector3D> vertices;
+    const auto add_row = [&](const double s) {
+      const auto edges = lane.GetCornerPositions(s, road_param.extra_lane_width);
+      geom::Vector3D across = edges.first - edges.second;
+      across.z = 0.0f;
+      const float width = std::sqrt(across.x * across.x + across.y * across.y);
+      const geom::Vector3D outward = width > 1e-4f ? across * (lean / width) : geom::Vector3D(0.0f, 0.0f, 0.0f);
+      const geom::Vector3D down(0.0f, 0.0f, depth);
+      vertices.push_back(edges.first - down + outward);
+      vertices.push_back(edges.first);
+      vertices.push_back(edges.first);
+      vertices.push_back(edges.second);
+      vertices.push_back(edges.second);
+      vertices.push_back(edges.second - down - outward);
+    };
+    double s_current = s_start;
+    do {
+      add_row(s_current);
+      s_current += road_param.resolution;
+    } while (s_current < s_end);
+    if (s_end - (s_current - road_param.resolution) > EPSILON) {
+      add_row(s_end - MESH_EPSILON);
+    }
+    const size_t number_of_rows = vertices.size() / vertices_in_width;
+
+    // The two ends of the lane get a closed face. It is drawn from both
+    // sides, so it shows whichever way the lane runs.
+    std::vector<size_t> end_face_indexes;
+    const auto add_end_face = [&](const size_t row, const size_t inner_row) {
+      const geom::Vector3D &first = vertices[row * vertices_in_width + 1];
+      const geom::Vector3D &second = vertices[row * vertices_in_width + 3];
+      geom::Vector3D along = first - vertices[inner_row * vertices_in_width + 1];
+      along.z = 0.0f;
+      const float length = std::sqrt(along.x * along.x + along.y * along.y);
+      const geom::Vector3D outward = length > 1e-4f ? along * (lean / length) : geom::Vector3D(0.0f, 0.0f, 0.0f);
+      const geom::Vector3D low_first = vertices[row * vertices_in_width] + outward;
+      const geom::Vector3D low_second = vertices[row * vertices_in_width + 5] + outward;
+      const size_t base = vertices.size();
+      vertices.push_back(first);
+      vertices.push_back(second);
+      vertices.push_back(low_second);
+      vertices.push_back(low_first);
+      for (const size_t offset : {1u, 2u, 3u, 1u, 3u, 4u, 1u, 3u, 2u, 1u, 4u, 3u}) {
+        end_face_indexes.push_back(base + offset);
+      }
+    };
+    if (number_of_rows >= 2) {
+      if (s_start <= lane.GetDistance() + 0.01) {
+        add_end_face(0, 1);
+      }
+      if (s_end >= lane.GetDistance() + lane.GetLength() - 0.01) {
+        add_end_face(number_of_rows - 1, number_of_rows - 2);
+      }
+    }
+
+    out_mesh.AddVertices(vertices);
+    out_mesh.AddMaterial("sidewalk");
+    for (size_t i = 0; i + 1 < number_of_rows; ++i) {
+      // the face at the first edge, the top, the face at the second edge
+      for (size_t j = 0; j < vertices_in_width - 1; j += 2) {
+        out_mesh.AddIndex(   j       + (   i       * vertices_in_width ) + 1);
+        out_mesh.AddIndex( ( j + 1 ) + (   i       * vertices_in_width ) + 1);
+        out_mesh.AddIndex(   j       + ( ( i + 1 ) * vertices_in_width ) + 1);
+
+        out_mesh.AddIndex( ( j + 1 ) + (   i       * vertices_in_width ) + 1);
+        out_mesh.AddIndex( ( j + 1 ) + ( ( i + 1 ) * vertices_in_width ) + 1);
+        out_mesh.AddIndex(   j       + ( ( i + 1 ) * vertices_in_width ) + 1);
+      }
+    }
+    for (const size_t index : end_face_indexes) {
+      out_mesh.AddIndex(index);
+    }
+    out_mesh.EndMaterial();
+    return std::make_unique<Mesh>(out_mesh);
+  }
+
   std::unique_ptr<Mesh> MeshFactory::GenerateWalls(const road::LaneSection &lane_section) const {
     Mesh out_mesh;
 
@@ -494,8 +592,19 @@ namespace geom {
   std::vector<std::unique_ptr<Mesh>> MeshFactory::GenerateWithMaxLen(
       const road::LaneSection &lane_section) const {
     std::vector<std::unique_ptr<Mesh>> mesh_uptr_list;
+    // A sidewalk lane is a kerb with side faces, every other lane a flat strip.
+    const auto lane_mesh = [this](const road::Lane &lane, const double s_from, const double s_to) {
+      return lane.GetType() == road::Lane::LaneType::Sidewalk ?
+          GenerateKerb(lane, s_from, s_to) : Generate(lane, s_from, s_to);
+    };
     if (lane_section.GetLength() < road_param.max_road_len) {
-      mesh_uptr_list.emplace_back(Generate(lane_section));
+      Mesh lane_section_mesh;
+      for (auto &&lane_pair : lane_section.GetLanes()) {
+        const auto &lane = lane_pair.second;
+        lane_section_mesh += *lane_mesh(
+            lane, lane.GetDistance() + EPSILON, lane.GetDistance() + lane.GetLength() - EPSILON);
+      }
+      mesh_uptr_list.emplace_back(std::make_unique<Mesh>(lane_section_mesh));
     } else {
       double s_current = lane_section.GetDistance() + EPSILON;
       const double s_end = lane_section.GetDistance() + lane_section.GetLength() - EPSILON;
@@ -503,7 +612,7 @@ namespace geom {
         const auto s_until = s_current + road_param.max_road_len;
         Mesh lane_section_mesh;
         for (auto &&lane_pair : lane_section.GetLanes()) {
-          lane_section_mesh += *Generate(lane_pair.second, s_current, s_until);
+          lane_section_mesh += *lane_mesh(lane_pair.second, s_current, s_until);
         }
         mesh_uptr_list.emplace_back(std::make_unique<Mesh>(lane_section_mesh));
         s_current = s_until;
@@ -511,7 +620,7 @@ namespace geom {
       if (s_end - s_current > EPSILON) {
         Mesh lane_section_mesh;
         for (auto &&lane_pair : lane_section.GetLanes()) {
-          lane_section_mesh += *Generate(lane_pair.second, s_current, s_end);
+          lane_section_mesh += *lane_mesh(lane_pair.second, s_current, s_end);
         }
         mesh_uptr_list.emplace_back(std::make_unique<Mesh>(lane_section_mesh));
       }
