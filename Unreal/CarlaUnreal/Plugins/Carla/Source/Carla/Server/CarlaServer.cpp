@@ -3833,10 +3833,17 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
       PMC->SetMaterial(0, Material);
     }
 
-    // Tag as terrain for semantic segmentation, mirroring the generated
-    // ground plane (OpenDriveGenerator's TagGeneratedComponent).
-    ATagger::SetStencilValue(*PMC, MeshActor->GetUniqueID(), cr::CityObjectLabel::Terrain, true);
-    PMC->ComponentTags.Add(FName(*ATagger::GetTagAsString(cr::CityObjectLabel::Terrain)));
+    // Tag for semantic segmentation by what the mesh is: a patch of road or
+    // of sidewalk must not read as terrain in the ground-truth labels. Any
+    // other mesh is terrain, mirroring the generated ground plane
+    // (OpenDriveGenerator's TagGeneratedComponent).
+    const FString Hint = MaterialName.ToLower();
+    const cr::CityObjectLabel Label =
+        Hint == TEXT("road") ? cr::CityObjectLabel::Roads :
+        Hint == TEXT("sidewalk") ? cr::CityObjectLabel::Sidewalks :
+        cr::CityObjectLabel::Terrain;
+    ATagger::SetStencilValue(*PMC, MeshActor->GetUniqueID(), Label, true);
+    PMC->ComponentTags.Add(FName(*ATagger::GetTagAsString(Label)));
 
     return R<void>::Success();
   };
