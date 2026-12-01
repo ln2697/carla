@@ -1107,6 +1107,16 @@ void AOpenDriveGenerator::GenerateGroundPlane()
           {
             continue;
           }
+          //  - raised pavement beside a carriageway (a sidewalk one curb
+          //    above the road): a vertex whose own cell has no driving
+          //    surface takes the sidewalk height, and the terrain triangle
+          //    it shares with the next road cell then slopes up through
+          //    the asphalt, leaving grass up to a cell wide on the lane.
+          //    Hold such a vertex below every neighbouring driving surface.
+          if (Neighbour.bDrive && !(Cell && Cell->bDrive))
+          {
+            GroundZ = FMath::Min(GroundZ, Neighbour.DriveMinZ - GroundPlaneZOffset);
+          }
           const bool bContinuous =
               OwnPavedZ != FLT_MAX &&
               (OwnPavedZ - Neighbour.PavedMinZ) <= ContinuousDropTolerance;
