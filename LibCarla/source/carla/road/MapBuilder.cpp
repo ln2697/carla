@@ -880,6 +880,11 @@ namespace road {
     DirectedPoint point = data.GetRoad(signal->_road_id).GetDirectedPointInNoLaneOffset(signal->_s);
     point.ApplyLateralOffset(static_cast<float>(-signal->_t));
     point.location.y *= -1; // Unreal Y axis hack
+    // The road surface at the signal's own t (<lateralProfile><shape>): on a
+    // road that tilts sideways the foot of the pole is otherwise above or
+    // below the ground.
+    point.location.z += static_cast<float>(
+        data.GetRoad(signal->_road_id).GetLateralShapeZ(signal->_s, signal->_t));
     point.location.z += static_cast<float>(signal->_zOffset);
     geom::Transform transform(point.location, geom::Rotation(
         geom::Math::ToDegrees(static_cast<float>(signal->_pitch)),
