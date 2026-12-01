@@ -148,13 +148,30 @@ FBoundingBox UBoundingBoxCalculator::GetActorBoundingBox(const AActor *Actor, ui
     }
     // Other, by default BB
     TArray<FBoundingBox> BBs = GetBBsOfActor(Actor);
-    FBoundingBox BB = CombineBBs(BBs);
-    // Conver to local space; GetBBsOfActor return BBs in world space
-    FTransform Transform = Actor->GetActorTransform();
-    BB.Origin = Transform.InverseTransformPosition(BB.Origin);
-    BB.Rotation = Transform.InverseTransformRotation(BB.Rotation.Quaternion()).Rotator();
-    BB.Rotation = Transform.GetRotation().Rotator();
-    return BB;
+    // GetBBsOfActor returns oriented boxes in world space. The box of the
+    // actor is the box around them in the actor's own axes. A box around
+    // them in world axes, labelled with the actor's rotation, is wrong for
+    // every actor that is turned: a prop spawned at yaw 90 got its length
+    // and width swapped and then turned once more by the client.
+    const FTransform Transform = Actor->GetActorTransform();
+    FBox LocalBox(ForceInit);
+    for (const FBoundingBox &Box : BBs)
+    {
+      const FTransform BoxToWorld(Box.Rotation, Box.Origin);
+      for (int32 Corner = 0; Corner < 8; ++Corner)
+      {
+        const FVector Sign(
+            (Corner & 1) ? 1.0 : -1.0,
+            (Corner & 2) ? 1.0 : -1.0,
+            (Corner & 4) ? 1.0 : -1.0);
+        LocalBox += Transform.InverseTransformPositionNoScale(BoxToWorld.TransformPosition(Box.Extent * Sign));
+      }
+    }
+    if (!LocalBox.IsValid)
+    {
+      return {};
+    }
+    return {LocalBox.GetCenter(), LocalBox.GetExtent(), FRotator::ZeroRotator};
 
   }
   return {};
