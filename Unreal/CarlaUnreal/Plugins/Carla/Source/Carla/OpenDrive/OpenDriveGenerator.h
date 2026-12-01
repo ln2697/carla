@@ -129,9 +129,28 @@ public:
 
   void GenerateAll();
 
+  /// Spawns one surface from a triangle list in metres (client frame).
+  /// `Material` is "what|material|tile": what the surface is (road,
+  /// sidewalk, roadline, or anything else for terrain), then a material
+  /// hint or the path of any material, then the size of one material tile
+  /// in metres. A single word such as "road" is both what the surface is
+  /// and its material hint, with a 5 m tile. Returns false when the mesh
+  /// actor could not be spawned.
+  static bool SpawnSurface(
+      UWorld *World,
+      const TArray<float> &Vertices,
+      const TArray<int32> &Triangles,
+      const FString &Material);
+
 protected:
 
   virtual void BeginPlay() override;
+
+  /// True for a town that ships with the simulator: a level with a
+  /// <MapName>.town.json next to its road file. That file holds the
+  /// generation parameters and every surface and object of the town, so
+  /// the street-furniture scatter stays off.
+  bool bTownBringsItsObjects = false;
 
   /// Determine the height where the spawners will be placed, relative to each
   /// RoutePlanner

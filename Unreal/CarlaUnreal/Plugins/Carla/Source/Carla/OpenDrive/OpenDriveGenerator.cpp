@@ -22,6 +22,10 @@
 #include "Misc/Paths.h"
 #include "UObject/UObjectIterator.h"
 #include "HAL/IConsoleManager.h"
+#include "Dom/JsonObject.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+#include "ProceduralMeshComponent.h"
 
 // carla.OpenDrive.StreetFurniture 0 skips the PCG lamp/vegetation/signage
 // scatter of generate_opendrive_world. Hybrid rendering over a neural scene
@@ -30,6 +34,15 @@
 static TAutoConsoleVariable<int32> CVarOpenDriveStreetFurniture(
     TEXT("carla.OpenDrive.StreetFurniture"), 1,
     TEXT("1 (default): scatter street furniture (lamps, vegetation, signage) on generated OpenDRIVE worlds. 0: bare road only."),
+    ECVF_Default);
+
+// carla.OpenDrive.GroundPlane 0 skips the terrain of generate_opendrive_world.
+// The terrain is fitted to the road heights only. A client whose roads follow
+// a height field of its own (a town with hills) lays the ground itself with
+// spawn_custom_mesh; the fitted terrain would cut through that ground.
+static TAutoConsoleVariable<int32> CVarOpenDriveGroundPlane(
+    TEXT("carla.OpenDrive.GroundPlane"), 1,
+    TEXT("1 (default): generate the terrain under generated OpenDRIVE worlds. 0: no terrain, the client lays its own ground."),
     ECVF_Default);
 
 #include <util/disable-ue4-macros.h>
@@ -1134,6 +1147,23 @@ void AOpenDriveGenerator::GenerateGroundPlane()
           }
         }
       }
+      //  - junction interior and corners: the turn paths of a junction do
+      //    not cover its whole area (the wedge of a fork, the middle of a
+      //    wide crossing), and a sidewalk corner next to such a gap lifts
+      //    the terrain there to sidewalk height: a mound of grass 10 cm
+      //    above the asphalt inside the junction. Near a junction path the
+      //    terrain stays below that path's surface.
+      constexpr float JunctionReach = 1200.0f;
+      if (Cell && !Cell->bDrive && Cell->DistToDrive >= 0.0f && Cell->DistToDrive < JunctionReach && CarlaMap.has_value())
+      {
+        const auto NearWp = CarlaMap->GetClosestWaypointOnRoad(
+            carla::geom::Location(FVector(X, Y, Cell->NearestPavedMinZ)));
+        if (NearWp && CarlaMap->IsJunction(NearWp->road_id))
+        {
+          const FTransform NearLane = CarlaMap->ComputeTransform(*NearWp);
+          GroundZ = FMath::Min(GroundZ, static_cast<float>(NearLane.GetLocation().Z) - GroundPlaneZOffset);
+        }
+      }
       Heights[IY * NumX + IX] = GroundZ;
     }
   }
@@ -1917,6 +1947,12 @@ void AOpenDriveGenerator::GeneratePoles()
     return;
   }
 
+  if (bTownBringsItsObjects)
+  {
+    UE_LOG(LogCarla, Log, TEXT("AOpenDriveGenerator: the town file brings its own objects, skipping street furniture"));
+    return;
+  }
+
   // Lamps and signage stand on the pavement (measured from the curb,
   // clamped onto the sidewalk); vegetation keeps the legacy driving-edge
   // offset so trees stay in the verge/yard past the sidewalk. Signage is
@@ -1994,7 +2030,14 @@ void AOpenDriveGenerator::GenerateAll()
 {
   GenerateRoadMesh();
   GenerateMedianFill();
-  GenerateGroundPlane();
+  if (CVarOpenDriveGroundPlane.GetValueOnGameThread() != 0)
+  {
+    GenerateGroundPlane();
+  }
+  else
+  {
+    UE_LOG(LogCarla, Log, TEXT("AOpenDriveGenerator: carla.OpenDrive.GroundPlane=0, skipping the terrain"));
+  }
   GenerateCrosswalkMesh();
   GenerateLaneMarkings();
   GenerateSpawnPoints();
@@ -2217,6 +2260,221 @@ void AOpenDriveGenerator::RunGenerationQA()
   UE_LOG(LogCarla, Log, TEXT("MapGenQA: report written to %s"), *ReportPath);
 }
 
+bool AOpenDriveGenerator::SpawnSurface(
+    UWorld *World,
+    const TArray<float> &Vertices,
+    const TArray<int32> &Triangles,
+    const FString &Material)
+{
+  // The vertices are metres in the client (UE-handed) frame; UE wants cm.
+  TArray<FVector> Verts;
+  Verts.Reserve(Vertices.Num() / 3);
+  for (int32 i = 0; i + 2 < Vertices.Num(); i += 3)
+  {
+    Verts.Add(FVector(Vertices[i] * 100.0f, Vertices[i + 1] * 100.0f, Vertices[i + 2] * 100.0f));
+  }
+  const TArray<int32> &Tris = Triangles;
+
+  // Area-weighted vertex normals. UE's left-handed winding means the
+  // front face is the one from which the vertices wind clockwise, so the
+  // outward normal of triangle (V0, V1, V2) is (V2-V0) x (V1-V0).
+  TArray<FVector> Normals;
+  Normals.Init(FVector::ZeroVector, Verts.Num());
+  for (int32 i = 0; i + 2 < Tris.Num(); i += 3)
+  {
+    const FVector &V0 = Verts[Tris[i]];
+    const FVector &V1 = Verts[Tris[i + 1]];
+    const FVector &V2 = Verts[Tris[i + 2]];
+    const FVector FaceNormal = FVector::CrossProduct(V2 - V0, V1 - V0);
+    Normals[Tris[i]] += FaceNormal;
+    Normals[Tris[i + 1]] += FaceNormal;
+    Normals[Tris[i + 2]] += FaceNormal;
+  }
+  for (FVector &Normal : Normals)
+  {
+    Normal = Normal.GetSafeNormal(1e-8, FVector::UpVector);
+  }
+
+  TArray<FString> MaterialParts;
+  Material.ParseIntoArray(MaterialParts, TEXT("|"), false);
+  const FString SurfaceKind = (MaterialParts.Num() > 0 ? MaterialParts[0] : FString()).ToLower();
+  const FString MaterialName = MaterialParts.Num() > 1 ? MaterialParts[1] : SurfaceKind;
+  const float TileMetres = MaterialParts.Num() > 2 ? FCString::Atof(*MaterialParts[2]) : 5.0f;
+  const float TileCm = 100.0f * (TileMetres > 0.01f ? TileMetres : 5.0f);
+  const bool bIsPaint = SurfaceKind == TEXT("roadline");
+
+  // Planar world-space UVs so tiled materials repeat sensibly.
+  TArray<FVector2D> UV0;
+  UV0.Reserve(Verts.Num());
+  for (const FVector &V : Verts)
+  {
+    UV0.Add(FVector2D(V.X / TileCm, V.Y / TileCm));
+  }
+
+  ACarlaProceduralMeshActor *MeshActor = World->SpawnActor<ACarlaProceduralMeshActor>();
+  if (MeshActor == nullptr)
+  {
+    return false;
+  }
+  UProceduralMeshComponent *PMC = MeshActor->MeshComponent;
+  PMC->bUseAsyncCooking = true;
+  PMC->bUseComplexAsSimpleCollision = true;
+  // Paint lies flush on the road and has no collision, like the lane
+  // markings of the generated roads.
+  PMC->SetCollisionEnabled(bIsPaint ? ECollisionEnabled::NoCollision : ECollisionEnabled::QueryAndPhysics);
+  PMC->CreateMeshSection_LinearColor(
+      0,
+      Verts,
+      Tris,
+      Normals,
+      UV0,
+      TArray<FLinearColor>(),
+      TArray<FProcMeshTangent>(),
+      !bIsPaint);
+
+  static const TMap<FString, FString> MaterialHints = {
+      {TEXT("grass"), TEXT("/Game/Carla/Static/GenericMaterials/Ground/MI_LargeLandscape_Grass.MI_LargeLandscape_Grass")},
+      {TEXT("dirt"), TEXT("/Game/Carla/Static/GenericMaterials/Ground/MI_Dirt.MI_Dirt")},
+      {TEXT("road"), TEXT("/Game/Carla/Static/GenericMaterials/Roads/MI_RoadAsphalt_Town15.MI_RoadAsphalt_Town15")},
+      {TEXT("sidewalk"), TEXT("/Game/Carla/Static/GenericMaterials/Sidewalk/MI_Sidewalk_Apartment.MI_Sidewalk_Apartment")},
+      {TEXT("roadline"), TEXT("/Game/Carla/Static/GenericMaterials/Roads/MI_Road_Asphalt_B_LaneMarkingWhite.MI_Road_Asphalt_B_LaneMarkingWhite")},
+      {TEXT("white"), TEXT("/Game/Carla/Static/GenericMaterials/Roads/MI_Road_Asphalt_B_LaneMarkingWhite.MI_Road_Asphalt_B_LaneMarkingWhite")},
+      {TEXT("yellow"), TEXT("/Game/Carla/Static/GenericMaterials/Roads/MI_Road_Asphalt_B_LaneMarkingYellow.MI_Road_Asphalt_B_LaneMarkingYellow")}};
+  const FString *MaterialPath = MaterialHints.Find(MaterialName.ToLower());
+  const FString ResolvedPath = (MaterialPath != nullptr) ? *MaterialPath : MaterialName;
+  if (UMaterialInterface *ResolvedMaterial = LoadObject<UMaterialInterface>(nullptr, *ResolvedPath))
+  {
+    PMC->SetMaterial(0, ResolvedMaterial);
+  }
+
+  // Tag for semantic segmentation by what the mesh is: a patch of road or
+  // of sidewalk must not read as terrain in the ground-truth labels. Any
+  // other mesh is terrain, mirroring the generated ground plane
+  // (OpenDriveGenerator's TagGeneratedComponent).
+  const crp::CityObjectLabel Label =
+      SurfaceKind == TEXT("road") ? crp::CityObjectLabel::Roads :
+      SurfaceKind == TEXT("sidewalk") ? crp::CityObjectLabel::Sidewalks :
+      bIsPaint ? crp::CityObjectLabel::RoadLines :
+      crp::CityObjectLabel::Terrain;
+  ATagger::SetStencilValue(*PMC, MeshActor->GetUniqueID(), Label, true);
+  PMC->ComponentTags.Add(FName(*ATagger::GetTagAsString(Label)));
+  return true;
+}
+
+namespace {
+
+  /// The frozen layout of a town that ships with the simulator, or null for
+  /// any other map: <maps dir>/OpenDrive/<MapName>.town.json.
+  TSharedPtr<FJsonObject> LoadTownFile(const UWorld &World)
+  {
+    FString MapName = World.GetMapName();
+#if WITH_EDITOR
+    MapName.RemoveFromStart(TEXT("UEDPIE_0_"));
+#endif // WITH_EDITOR
+    const ACarlaGameModeBase *GameMode = UCarlaStatics::GetGameMode(&World);
+    if (GameMode == nullptr || MapName.Equals(TEXT("OpenDriveMap"), ESearchCase::IgnoreCase))
+    {
+      return nullptr;
+    }
+    const FString Path = GameMode->GetFullMapPath() / TEXT("OpenDrive") / (MapName + TEXT(".town.json"));
+    FString Text;
+    if (!FFileHelper::LoadFileToString(Text, *Path))
+    {
+      return nullptr;
+    }
+    TSharedPtr<FJsonObject> Town;
+    if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Town) || !Town.IsValid())
+    {
+      UE_LOG(LogCarla, Error, TEXT("AOpenDriveGenerator: %s is not valid JSON"), *Path);
+      return nullptr;
+    }
+    UE_LOG(LogCarla, Log, TEXT("AOpenDriveGenerator: town file %s"), *Path);
+    return Town;
+  }
+
+  /// Spawns the surfaces and the objects of a town file. Objects of one
+  /// mesh share one instanced component: they are part of the map, not
+  /// actors of the episode.
+  void SpawnTown(UWorld &World, const FJsonObject &Town)
+  {
+    int32 NumSurfaces = 0;
+    const TArray<TSharedPtr<FJsonValue>> *Surfaces = nullptr;
+    if (Town.TryGetArrayField(TEXT("surfaces"), Surfaces))
+    {
+      for (const TSharedPtr<FJsonValue> &Value : *Surfaces)
+      {
+        const TSharedPtr<FJsonObject> Surface = Value->AsObject();
+        TArray<float> Vertices;
+        for (const TSharedPtr<FJsonValue> &Number : Surface->GetArrayField(TEXT("vertices")))
+        {
+          Vertices.Add(static_cast<float>(Number->AsNumber()));
+        }
+        TArray<int32> Triangles;
+        for (const TSharedPtr<FJsonValue> &Number : Surface->GetArrayField(TEXT("triangles")))
+        {
+          Triangles.Add(static_cast<int32>(Number->AsNumber()));
+        }
+        if (AOpenDriveGenerator::SpawnSurface(&World, Vertices, Triangles, Surface->GetStringField(TEXT("material"))))
+        {
+          ++NumSurfaces;
+        }
+      }
+    }
+
+    // Each item is [index into paths, x, y, z (m), yaw (deg), scale, ...].
+    const TArray<TSharedPtr<FJsonValue>> *Paths = nullptr;
+    const TArray<TSharedPtr<FJsonValue>> *Items = nullptr;
+    int32 NumObjects = 0;
+    int32 NumMissing = 0;
+    if (Town.TryGetArrayField(TEXT("paths"), Paths) && Town.TryGetArrayField(TEXT("items"), Items))
+    {
+      TArray<TArray<FTransform>> Transforms;
+      Transforms.SetNum(Paths->Num());
+      for (const TSharedPtr<FJsonValue> &Value : *Items)
+      {
+        const TArray<TSharedPtr<FJsonValue>> &Item = Value->AsArray();
+        const int32 Index = static_cast<int32>(Item[0]->AsNumber());
+        if (Item.Num() < 6 || !Transforms.IsValidIndex(Index))
+        {
+          continue;
+        }
+        Transforms[Index].Add(FTransform(
+            FRotator(0.0, Item[4]->AsNumber(), 0.0),
+            FVector(Item[1]->AsNumber(), Item[2]->AsNumber(), Item[3]->AsNumber()) * 100.0,
+            FVector(Item[5]->AsNumber())));
+      }
+      for (int32 Index = 0; Index < Transforms.Num(); ++Index)
+      {
+        if (Transforms[Index].IsEmpty())
+        {
+          continue;
+        }
+        const FString Path = (*Paths)[Index]->AsString();
+        UStaticMesh *Mesh = LoadObject<UStaticMesh>(nullptr, *(Path + TEXT(".") + FPaths::GetBaseFilename(Path)));
+        AActor *Actor = Mesh != nullptr ? World.SpawnActor<AActor>() : nullptr;
+        if (Actor == nullptr)
+        {
+          UE_LOG(LogCarla, Warning, TEXT("AOpenDriveGenerator: town mesh %s not found"), *Path);
+          NumMissing += Transforms[Index].Num();
+          continue;
+        }
+        UInstancedStaticMeshComponent *Component = NewObject<UInstancedStaticMeshComponent>(Actor);
+        Component->SetStaticMesh(Mesh);
+        Component->SetMobility(EComponentMobility::Static);
+        Actor->SetRootComponent(Component);
+        Actor->AddInstanceComponent(Component);
+        Component->RegisterComponent();
+        Component->AddInstances(Transforms[Index], false, true);
+        ATagger::TagActor(*Actor, true);
+        NumObjects += Transforms[Index].Num();
+      }
+    }
+    UE_LOG(LogCarla, Log, TEXT("AOpenDriveGenerator: town spawned, %d surfaces, %d objects, %d objects without mesh"),
+        NumSurfaces, NumObjects, NumMissing);
+  }
+
+} // namespace
+
 void AOpenDriveGenerator::BeginPlay()
 {
   Super::BeginPlay();
@@ -2224,7 +2482,32 @@ void AOpenDriveGenerator::BeginPlay()
   const FString XodrContent = UOpenDrive::GetXODR(GetWorld());
   LoadOpenDrive(XodrContent);
 
+  const TSharedPtr<FJsonObject> Town = LoadTownFile(*GetWorld());
+  bTownBringsItsObjects = Town.IsValid();
+  UCarlaGameInstance *GameInstance = UCarlaStatics::GetGameInstance(GetWorld());
+  const TSharedPtr<FJsonObject> *Generation = nullptr;
+  if (Town.IsValid() && GameInstance != nullptr && Town->TryGetObjectField(TEXT("generation"), Generation))
+  {
+    carla::rpc::OpendriveGenerationParameters Parameters;
+    (*Generation)->TryGetNumberField(TEXT("vertex_distance"), Parameters.vertex_distance);
+    (*Generation)->TryGetNumberField(TEXT("max_road_length"), Parameters.max_road_length);
+    (*Generation)->TryGetNumberField(TEXT("wall_height"), Parameters.wall_height);
+    (*Generation)->TryGetNumberField(TEXT("additional_width"), Parameters.additional_width);
+    (*Generation)->TryGetBoolField(TEXT("smooth_junctions"), Parameters.smooth_junctions);
+    (*Generation)->TryGetBoolField(TEXT("enable_mesh_visibility"), Parameters.enable_mesh_visibility);
+    GameInstance->SetOpendriveGenerationParameters(Parameters);
+  }
+
   GenerateAll();
+
+  if (Town.IsValid())
+  {
+    SpawnTown(*GetWorld(), *Town);
+    if (ACarlaGameModeBase *GameMode = UCarlaStatics::GetGameMode(GetWorld()))
+    {
+      GameMode->RegisterEnvironmentObjects();
+    }
+  }
 
   auto World = GetWorld();
   check(World != nullptr);
