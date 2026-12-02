@@ -67,6 +67,8 @@ public:
   UPROPERTY(Category="Walker Base", BlueprintReadWrite, EditAnywhere)
   float VehicleSensorPeriod = 0.02f;
 
+  uint64 LastVehicleImpactCheckFrame = MAX_uint64;
+
   /// Lateral clearance (cm) added on top of the capsule radius and
   /// sensor margin when testing a fast vehicle's predicted path. Stands
   /// in for the vehicle body's half width, since the prediction sweeps

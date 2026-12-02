@@ -20,6 +20,7 @@
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "Engine/OverlapResult.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "TimerManager.h"
 #include <util/ue-header-guard-end.h>
@@ -273,6 +274,32 @@ void AWalkerBase::TryKillFromVehicle(AActor *OtherActor)
   }
 }
 
+namespace
+{
+  // The bounds of every vehicle, read once per engine frame: the walkers' polls of one frame run after physics,
+  // while no vehicle moves.
+  const TArray<FBox> &VehicleBoundsOfThisFrame(UWorld &World)
+  {
+    static const UWorld *CachedWorld = nullptr;
+    static uint64 CachedFrame = MAX_uint64;
+    static TArray<FBox> Bounds;
+    if (CachedWorld != &World || CachedFrame != GFrameCounter)
+    {
+      CachedWorld = &World;
+      CachedFrame = GFrameCounter;
+      Bounds.Reset();
+      for (TActorIterator<ACarlaWheeledVehicle> It(&World); It; ++It)
+      {
+        Bounds.Add(It->GetComponentsBoundingBox(/*bNonColliding=*/true, /*bIncludeFromChildActors=*/true));
+      }
+    }
+    return Bounds;
+  }
+
+  // Slack on the vehicles' bounds, for collision geometry that reaches past a component's bounds.
+  constexpr float VehicleBoundsSlack = 100.0f;
+}
+
 void AWalkerBase::CheckVehicleImpact()
 {
   if (!bAlive)
@@ -280,6 +307,13 @@ void AWalkerBase::CheckVehicleImpact()
     GetWorldTimerManager().ClearTimer(VehicleSensorTimer);
     return;
   }
+  // A looping timer with a period shorter than the frame fires several times in one frame to catch up; nothing
+  // moves between those calls, so only the first of a frame can find an impact.
+  if (LastVehicleImpactCheckFrame == GFrameCounter)
+  {
+    return;
+  }
+  LastVehicleImpactCheckFrame = GFrameCounter;
   // Proximity query instead of component overlap events: it does not
   // depend on any other component's GenerateOverlapEvents flag (the
   // blueprint-era death triggers lost their event bindings in the UE5
@@ -305,6 +339,23 @@ void AWalkerBase::CheckVehicleImpact()
   const float Dt = FMath::Max(VehicleSensorPeriod, GetWorld()->GetDeltaSeconds());
   const float QueryRadius =
       ContactRadius + VehicleBodyAllowance + VehicleSensorSpeedBound * Dt * 1.25f;
+
+  // The overlap query is the costly part of the poll; with no vehicle's bounds within its reach it finds none.
+  const float QueryReach = FMath::Max(QueryRadius, HalfHeight) + VehicleBoundsSlack;
+  const FVector QueryCenter = GetActorLocation();
+  bool bVehicleWithinReach = false;
+  for (const FBox &Bounds : VehicleBoundsOfThisFrame(*GetWorld()))
+  {
+    if (Bounds.ComputeSquaredDistanceToPoint(QueryCenter) <= FMath::Square(QueryReach))
+    {
+      bVehicleWithinReach = true;
+      break;
+    }
+  }
+  if (!bVehicleWithinReach)
+  {
+    return;
+  }
 
   TArray<FOverlapResult> Overlaps;
   FCollisionObjectQueryParams ObjectParams;
